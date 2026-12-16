@@ -6,9 +6,9 @@
  *   Receive   through the BK4819's FSK modem (radio/fskrx.c, experimental, not tried on a radio yet). Heard
  *             stations are listed newest first: call, kind, distance (when both positions are known). The line under
  *             the title shows how far the receiver gets: sync words found, good frames, bad checksums.
- *   Send      1 sends our position report now (radio/aprs.c, AFSK from the BK4819's tone generator, radio.c
- *             RADIO_SendAfsk), through the normal transmit checks (TX lock: only where the radio may transmit). With
- *             BEACON set, it is also sent every 10, 20 or 30 minutes while the app is open.
+ *   Send      1 sends our position report now (radio/aprs.c, AFSK from the BK4819's tone generator: send_tones
+ *             below, not RADIO_SendAfsk, see there), through the normal transmit checks (TX lock: only where the radio
+ *             may transmit). With BEACON set, it is also sent every 10, 20 or 30 minutes while the app is open.
  *             SEND BY MODEM (0, or the settings) sends through the BK4819's own FFSK modem instead (radio/fsktx.h,
  *             SYS_FEATURE_FSKTX; a system that has it): experimental, never tried on a radio, and 1200/1800 Hz, not
  *             Bell 202's 1200/2200, so not every receiver decodes it. Not saved: it can be TONE again the next
@@ -633,6 +633,74 @@ static bool send_modem(const uint8_t *f, unsigned n, const char **done)
 #endif
 }
 
+/* TONE: Bell 202 from the tone generator, set up as the 1750 Hz key sets it (RADIO_TxTone without the local monitor),
+ * then tone 1's frequency (REG_71) at each bit, 1200 or 2200 Hz, 1200 bits a second on the system's timer: what
+ * RADIO_SendAfsk does, but for one thing. RADIO_SendAfsk asks for the monitor, and the monitor's REG_30 rewrite left a
+ * silent carrier: on an NRFB V0.05 radio (2026-12-16) APRS sent that way was not heard at all, nor DTMF with SIDETONE
+ * on KEYS, while DTMF and 1750 Hz with it OFF were heard. Without the monitor the microphone stays on (REG_30 as the
+ * PTT sets it): a cable in the jack cuts it off, so in KISS nothing else gets in.
+ * The bits as radio/ax25.c AX25_TxNext makes them (not exported to apps): pre flags, the frame (its FCS last) LSB
+ * first with a 0 after five 1s, 3 flags; NRZI, a 0 changes the tone. */
+#define TONE_WORD(hz) ((uint16_t)(((uint32_t)(hz) * 1032444u + 50000u) / 100000u))   /* driver/bk4819.c BK4819_ToneWord */
+
+static unsigned tone_bits(const uint8_t *f, unsigned n, unsigned pre, void (*bit)(bool mark, void *c), void *c)
+{
+	bool level = true;
+	unsigned k = 0, ones = 0;            /* 1s in a row, across bytes */
+
+	for (unsigned i = 0; i < pre + n + 3u; i++) {
+		bool flag = i < pre || i >= pre + n;
+		uint8_t b = flag ? 0x7Eu : f[i - pre];
+
+		if (flag)
+			ones = 0;
+		for (unsigned j = 0; j < 8u; j++) {
+			bool one = b >> j & 1u;
+
+			if (!one)
+				level = !level;
+			bit(level, c);
+			k++;
+			if (!flag && (one ? ++ones == 5u : (ones = 0, false))) {
+				level = !level;              /* the stuffed 0 */
+				bit(level, c);
+				k++;
+				ones = 0;
+			}
+		}
+	}
+	return k;
+}
+
+typedef struct {
+	uint32_t t0, k, per8;                /* start, bits so far, ticks of 8 bits / 150 = one bit */
+} ToneClock_t;
+
+static void tone_bit(bool mark, void *c)
+{
+	ToneClock_t *t = c;
+
+	BK4819_WriteRegister(BK4819_REG_71, mark ? TONE_WORD(1200) : TONE_WORD(2200));
+	t->k++;
+	while (SYSTEM_Raw() - t->t0 < t->k * t->per8 / 150u)    /* k / 1200 s, no 64-bit division */
+		;
+	if (!(t->k & 63u))
+		SYSTEM_WatchdogClear();
+}
+
+/* while transmitting; false: the tone generator was refused (not transmitting) */
+static bool send_tones(const uint8_t *f, unsigned n, unsigned pre)
+{
+	ToneClock_t t = { 0, 0, SYSTEM_TicksPerSec() / 8u };
+
+	if (!RADIO_TxTone(17, false))         /* tone 1 on, at 1000 Hz for now; REG_72 (tone 2) 0 */
+		return false;
+	t.t0 = SYSTEM_Raw();
+	(void)tone_bits(f, n, pre ? pre : 1u, tone_bit, &t);
+	RADIO_TxToneOff();
+	return true;
+}
+
 /* SEND BY: the other way. False, and it says why, when this system has no modem transmitter. */
 static bool tx_toggle(void)
 {
@@ -659,7 +727,7 @@ static bool tx_frame(const uint8_t *f, unsigned n, const char *done)
 		if (!s_vmode)
 			line(118, s_tx ? "SENDING (MODEM)..." : "SENDING...", COLOR_TX);
 		if (!s_tx || !send_modem(f, n, &done))
-			RADIO_SendAfsk(f, n, s_pre);
+			(void)send_tones(f, n, s_pre);
 		RADIO_EndTx();
 	}
 	gVfo.tx_tone = tone;
