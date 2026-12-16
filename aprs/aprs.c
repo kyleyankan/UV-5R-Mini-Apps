@@ -9,10 +9,15 @@
  *   Send      1 sends our position report now (radio/aprs.c, AFSK from the BK4819's tone generator, radio.c
  *             RADIO_SendAfsk), through the normal transmit checks (TX lock: only where the radio may transmit). With
  *             BEACON set, it is also sent every 10, 20 or 30 minutes while the app is open.
+ *             SEND BY MODEM (0, or the settings) sends through the BK4819's own FFSK modem instead (radio/fsktx.h,
+ *             SYS_FEATURE_FSKTX; a system that has it): experimental, never tried on a radio, and 1200/1800 Hz, not
+ *             Bell 202's 1200/2200, so not every receiver decodes it. Not saved: it can be TONE again the next
+ *             time the app opens.
  *   Settings  * : MENU picks a row, UP/DOWN change it (call sign, position and frequency are typed), MENU keeps it,
  *             EXIT puts it back. The frequency (typed in MHz; none: the region's) is kept in the app's own flash.
  *             The rows: call sign (keypad letters, ui/textentry.h: 2 = A B C 2 ..., F numbers), SSID, icon, latitude and longitude (typed DDMM.m, *
- *             flips N/S or E/W), the beacon time and the receive mode. Kept with the radio's settings.
+ *             flips N/S or E/W), the beacon time and how to send (TONE or MODEM). Kept with the radio's settings, but for
+ *             SEND BY.
  *
  *   Messages  2 : who to, the text, SEND, and the last messages to us. One to us opens by itself (unless something is being
  *             typed or set), MENU answers it. Numbered messages to us are acknowledged; ours carry a number, and the
@@ -25,7 +30,7 @@
  *
  * Timed beacons and acknowledgements wait until nobody else is on the channel (RADIO_Carrier).
  *
- * Keys on the list: UP/DOWN pick, MENU the station's details, 1 beacon, 2 messages, 0 the other receive mode, * settings,
+ * Keys on the list: UP/DOWN pick, MENU the station's details, 1 beacon, 2 messages, 0 TONE or MODEM, * settings,
  * EXIT back. */
 #include "app/userapp.h"
 #define APP_MODE 1                       /* MODULATION: APRS (gAppMode) */
@@ -50,6 +55,9 @@
 #define SAY_MS       2500u
 #define DUP_MS       30000u              /* the same packet again (digipeated) within this: counted, not listed */
 #define PRE_FLAGS    36u                 /* 240 ms of flags before the frame */
+#ifndef FSKRX_MODE_APRS
+#define FSKRX_MODE_APRS 1u               /* older systems' headers: their mode 1 is FFSK 1200/2400 too */
+#endif
 
 typedef struct {
 	AprsHeard_t h;
@@ -58,7 +66,7 @@ typedef struct {
 } Heard_t;
 
 enum { V_LIST, V_DETAIL, V_MSG, V_READ, V_TYPE, V_SET, V_EDIT };   /* V_TYPE: a field of V_MSG */
-enum { S_FREQ, S_CALL, S_SSID, S_ICON, S_LAT, S_LON, S_BEACON, S_MODE, S_N };
+enum { S_FREQ, S_CALL, S_SSID, S_ICON, S_LAT, S_LON, S_BEACON, S_TX, S_N };
 #define FREQ_KEY   0x46525031u          /* the tag of the kept frequency */
 
 static AprsConf_t s_c;
@@ -66,7 +74,8 @@ static uint32_t   s_freq, s_freq_kept;   /* 10 Hz units, 0: the region's */
 static uint8_t    s_old;                 /* a choice row's value before UP/DOWN, for EXIT */
 static Vfo_t      s_vfo_was;
 static Heard_t    s_heard[HEARD_N];
-static uint8_t    s_n, s_sel, s_view, s_row, s_mode;
+static uint8_t    s_n, s_sel, s_view, s_row;
+static uint8_t    s_tx;                 /* how to send: 0 the tone generator (Bell 202), 1 the FSK modem */
 static bool       s_redraw;
 static uint8_t    s_drawn = 0xFF;        /* the view drawn last: another one needs the whole screen */
 static char       s_say[22];
@@ -113,6 +122,25 @@ static const StorageFeature_t *store(void)
 	const StorageFeature_t *st = (const StorageFeature_t *)SYS_Feature(SYS_FEATURE_STORE, APPDATA_FEATURE_REV);
 
 	return st && st->size >= sizeof *st ? st : 0;
+}
+
+/* The FSK modem's transmitter: 0 on a system without it (its headers have no SYS_FEATURE_FSKTX, or its table) */
+#ifdef SYS_FEATURE_FSKTX
+static const FskTxFeature_t *modem(void)
+{
+	const FskTxFeature_t *f = (const FskTxFeature_t *)SYS_Feature(SYS_FEATURE_FSKTX, FSKTX_FEATURE_REV);
+
+	return f && f->size >= sizeof *f ? f : 0;
+}
+#endif
+
+static bool have_modem(void)
+{
+#ifdef SYS_FEATURE_FSKTX
+	return modem() != 0;
+#else
+	return false;
+#endif
 }
 
 static bool miles(void) { return TXLOCK_Region() == REGION_US; }
@@ -379,7 +407,7 @@ static void draw_read(void)
 	bottom("MENU ANSWER EXIT BACK");
 }
 
-static const char *const MODE_NAME[2] = { "1200/1800", "1200/2400" };
+static const char *const TX_NAME[2] = { "TONE", "MODEM" };
 static const char *const EVERY_NAME[4] = { "OFF", "10 MIN", "20 MIN", "30 MIN" };
 
 static void set_value(char *o, unsigned row)
@@ -398,7 +426,7 @@ static void set_value(char *o, unsigned row)
 	case S_LAT:    APRS_LatText(o, s_c.lat); break;
 	case S_LON:    APRS_LonText(o, s_c.lon); break;
 	case S_BEACON: put(o, EVERY_NAME[s_c.every & 3u]); break;
-	default:       put(o, MODE_NAME[s_mode]); break;
+	default:       put(o, TX_NAME[s_tx & 1u]); break;
 	}
 }
 
@@ -443,7 +471,7 @@ static void edit_value(char *o, unsigned row)
 
 static void draw_set(void)
 {
-	static const char *const LABEL[S_N] = { "FREQ", "CALL", "SSID", "ICON", "LAT", "LON", "BEACON", "RX MODE" };
+	static const char *const LABEL[S_N] = { "FREQ", "CALL", "SSID", "ICON", "LAT", "LON", "BEACON", "SEND BY" };
 
 	for (unsigned r = 0; r < S_N; r++) {
 		char b[24], *o = put(b, LABEL[r]);
@@ -488,6 +516,49 @@ static void draw(bool full)
 }
 
 /* ------------------------------------------------------------------ sending */
+/* MODEM: through the chip's FSK modem, while transmitting. False if it was refused before anything went out (the tone
+ * generator sends it then); *done says so when the modem stopped early or never said it was done. */
+static bool send_modem(const uint8_t *f, unsigned n, const char **done)
+{
+#ifdef SYS_FEATURE_FSKTX
+	const FskTxFeature_t *m = modem();
+
+	if (!m)
+		return false;
+	(void)m->send(f, n, PRE_FLAGS, FSKTX_ORDER_AUTO);
+	switch (m->stat()->result) {
+	case FSKTX_OK:
+		return true;
+	case FSKTX_NO_DONE:
+		if (*done)
+			*done = "MODEM: NO TX DONE";
+		return true;
+	case FSKTX_SHORT:
+		if (*done)
+			*done = "MODEM: CUT SHORT";
+		return true;
+	default:
+		return false;
+	}
+#else
+	(void)f;
+	(void)n;
+	(void)done;
+	return false;
+#endif
+}
+
+/* SEND BY: the other way. False, and it says why, when this system has no modem transmitter. */
+static bool tx_toggle(void)
+{
+	if (!s_tx && !have_modem()) {
+		say("MODEM: NEWER SYSTEM");
+		return false;
+	}
+	s_tx ^= 1u;
+	return true;
+}
+
 /* on the air now, through the usual transmit checks; done: what to say then (0: nothing, nor why not) */
 static bool tx_frame(const uint8_t *f, unsigned n, const char *done)
 {
@@ -501,13 +572,14 @@ static bool tx_frame(const uint8_t *f, unsigned n, const char *done)
 	ok = RADIO_StartTx();
 	if (ok) {
 		if (!s_vmode)
-			line(118, "SENDING...", COLOR_TX);
-		RADIO_SendAfsk(f, n, PRE_FLAGS);
+			line(118, s_tx ? "SENDING (MODEM)..." : "SENDING...", COLOR_TX);
+		if (!s_tx || !send_modem(f, n, &done))
+			RADIO_SendAfsk(f, n, PRE_FLAGS);
 		RADIO_EndTx();
 	}
 	gVfo.tx_tone = tone;
 	gVfo.ptt_id = pid;
-	FSKRX_Start(s_mode);
+	FSKRX_Start(FSKRX_MODE_APRS);
 	if (!ok) {
 		const char *why = RADIO_TxRefusal();
 		if (done)
@@ -800,7 +872,7 @@ static void start(bool fresh)
 	if (fresh || !s_beacon_ms || s_beacon_ms > every_ms())
 		s_beacon_ms = every_ms();        /* as a mode: kept while it stops and starts again */
 	s_last = gAppsUptimeMs;
-	FSKRX_Start(s_mode);
+	FSKRX_Start(FSKRX_MODE_APRS);
 }
 
 static void vm_start(void)
@@ -819,11 +891,9 @@ static uint8_t choice(int by)
 	case S_ICON:   return s_c.icon = (uint8_t)((s_c.icon + (int)APRS_ICONS + by) % (int)APRS_ICONS);
 	case S_BEACON: return s_c.every = (uint8_t)((s_c.every + 4 + by) & 3);
 	default:
-		if (by) {
-			s_mode ^= 1u;
-			FSKRX_Start(s_mode);
-		}
-		return s_mode;
+		if (by)
+			(void)tx_toggle();
+		return s_tx;
 	}
 }
 
@@ -916,8 +986,8 @@ static void edit_key(KEY_Code_t k)
 				s_c.icon = s_old;
 			else if (s_row == S_BEACON)
 				s_c.every = s_old;
-			else if (s_mode != s_old)
-				(void)choice(1);
+			else
+				s_tx = s_old;
 			s_view = V_SET;
 		}
 	} else if (s_row == S_CALL) {
@@ -1009,6 +1079,23 @@ static bool mon(const char *a)
 		o = APPS_PutInt(o, st->order == 0xFF ? -1 : st->order);
 		o = put(o, FSKRX_Inverted() ? " sync 0101" : " sync FEFE");
 		MON_Line(b);
+#ifdef SYS_FEATURE_FSKTX
+		if (modem()) {                   /* the modem's last send */
+			const FskTxStat_t *t = modem()->stat();
+			o = put(b, s_tx ? "@tx modem" : "@tx tone");
+			o = put(o, ", modem bytes ");
+			o = APPS_PutInt(o, t->bytes);
+			o = put(o, " refills ");
+			o = APPS_PutInt(o, t->refills);
+			o = put(o, " ms ");
+			o = APPS_PutInt(o, t->ms);
+			o = put(o, " order ");
+			o = APPS_PutInt(o, t->order);
+			o = put(o, " result ");
+			o = APPS_PutInt(o, t->result);
+			MON_Line(b);
+		}
+#endif
 		o = put(b, "@regs");
 		{
 			static const uint8_t R[] = { 0x02, 0x0C, 0x3F, 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E, 0x70, 0x72 };
@@ -1036,9 +1123,10 @@ static bool mon(const char *a)
 		}
 		return true;
 	}
-	if (mword(&a, "mode")) {
-		s_mode = (uint8_t)(mhex(&a) & 1u);
-		FSKRX_Start(s_mode);
+	if (mword(&a, "tx")) {                /* tx 0 = TONE, tx 1 = MODEM */
+		if ((mhex(&a) & 1u) != s_tx)
+			(void)tx_toggle();
+		MON_Line(s_tx ? "@tx modem" : "@tx tone");
 		s_redraw = true;
 		return true;
 	}
@@ -1048,7 +1136,7 @@ static bool mon(const char *a)
 		return true;
 	}
 	if (mword(&a, "restart")) {
-		FSKRX_Start(s_mode);
+		FSKRX_Start(FSKRX_MODE_APRS);
 		return true;
 	}
 	if (mword(&a, "beacon")) {
@@ -1099,7 +1187,7 @@ static bool mon(const char *a)
 		heard(f, n - 2u);
 		return true;
 	}
-	MON_Line("@app: stat raw mode N sync HHHH LLLL restart beacon conf heard TNC2");
+	MON_Line("@app: stat raw tx N sync HHHH LLLL restart beacon conf heard TNC2");
 	return mword(&a, "help");
 }
 #endif
@@ -1215,7 +1303,7 @@ static AppsResult_t key(KEY_Code_t k)
 			if (gVfo.freq != aprs_freq()) {
 				gVfo.freq = aprs_freq();
 				RADIO_Apply();
-				FSKRX_Start(s_mode);
+				FSKRX_Start(FSKRX_MODE_APRS);
 			}
 		} else if (k == KEY_ACT_UP)
 			s_row = (uint8_t)((s_row + S_N - 1u) % S_N);
@@ -1257,11 +1345,8 @@ static AppsResult_t key(KEY_Code_t k)
 		s_mrow = unread() ? 3u : s_to[0] ? 1u : 0u;
 	} else if (k == KEY_1)
 		send_beacon();
-	else if (k == KEY_0) {
-		s_mode ^= 1u;
-		FSKRX_Start(s_mode);
-		say(s_mode ? "RX FFSK 1200/2400" : "RX FFSK 1200/1800");
-	}
+	else if (k == KEY_0 && tx_toggle())
+		say(s_tx ? "SEND BY MODEM (TEST)" : "SEND BY TONE");
 	s_redraw = true;
 	return APPS_STAY;
 }
@@ -1301,4 +1386,4 @@ static AppsResult_t tick(bool full)
 }
 
 USER_APP_FULL("APRS", enter, key, tick, leave, false, false,
-	"UP/DN  PICK\nMENU  DETAILS\n1  SEND BEACON\n2  MESSAGES\n*  SETTINGS\n0  RX MODE\nEXIT  LEAVE\nIN SETTINGS:\nMENU  PICK OR KEEP\nUP/DN  CHANGE\n*  N/S OR E/W", 0);
+	"UP/DN  PICK\nMENU  DETAILS\n1  SEND BEACON\n2  MESSAGES\n*  SETTINGS\n0  TONE OR MODEM\nEXIT  LEAVE\nIN SETTINGS:\nMENU  PICK OR KEEP\nUP/DN  CHANGE\n*  N/S OR E/W", 0);
