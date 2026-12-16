@@ -28,16 +28,25 @@
  *             (call, distance and direction, or what it sent), a message to us with the envelope, and is acknowledged.
  *             The timed beacon goes out from there too. The list and the messages are here when the app is opened.
  *
+ *   KISS      3 : the radio is a KISS TNC for a program on a computer (Xastir, YAAC, APRSIS32, aprs_radio.py ...), on the
+ *             programming cable (app/serial.h: 115200 8N1). Each AX.25 frame the computer sends is checked and sent the
+ *             way SEND BY says, once the cable and the channel are quiet; each frame heard goes to the computer. Only
+ *             while this screen is open; EXIT (or the computer's KISS "return", C0 FF C0) ends it. Meanwhile the radio
+ *             sends nothing of its own: no beacon, no acknowledgement (the computer's job), and a message to us is
+ *             not opened. The frames wait in the scratch RAM, so another app running in the background is ended
+ *             (SCRATCH_Get). Experimental, not tried on a radio.
+ *
  * Timed beacons and acknowledgements wait until nobody else is on the channel (RADIO_Carrier).
  *
- * Keys on the list: UP/DOWN pick, MENU the station's details, 1 beacon, 2 messages, 0 TONE or MODEM, * settings,
- * EXIT back. */
+ * Keys on the list: UP/DOWN pick, MENU the station's details, 1 beacon, 2 messages, 3 KISS, 0 TONE or MODEM,
+ * * settings, EXIT back. */
 #include "app/userapp.h"
 #define APP_MODE 1                       /* MODULATION: APRS (gAppMode) */
 #include "app/app.h"
 #include "app/appdata.h"
 #include "app/keys.h"
 #include "app/monitor.h"
+#include "app/scratch.h"
 #include "driver/bk4819.h"
 #include "driver/st7735s.h"
 #include "radio/aprs.h"
@@ -85,7 +94,7 @@ typedef struct {
 	uint8_t     count;
 } Heard_t;
 
-enum { V_LIST, V_DETAIL, V_MSG, V_READ, V_TYPE, V_SET, V_EDIT };   /* V_TYPE: a field of V_MSG */
+enum { V_LIST, V_DETAIL, V_MSG, V_READ, V_TYPE, V_SET, V_EDIT, V_KISS };   /* V_TYPE: a field of V_MSG */
 enum { S_FREQ, S_CALL, S_SSID, S_ICON, S_LAT, S_LON, S_BEACON, S_TX, S_N };
 #define FREQ_KEY   0x46525031u          /* the tag of the kept frequency */
 
@@ -96,6 +105,7 @@ static Vfo_t      s_vfo_was;
 static Heard_t    s_heard[HEARD_N];
 static uint8_t    s_n, s_sel, s_view, s_row;
 static uint8_t    s_tx;                 /* how to send: 0 the tone generator (Bell 202), 1 the FSK modem */
+static uint8_t    s_pre = PRE_FLAGS;    /* flags before a frame: PRE_FLAGS, or in KISS the computer's TXDELAY */
 static bool       s_redraw;
 static uint8_t    s_drawn = 0xFF;        /* the view drawn last: another one needs the whole screen */
 static char       s_say[22];
@@ -125,6 +135,36 @@ static uint8_t  s_m_seq, s_m_acked;      /* the number of the message sent; 0 no
 static bool     s_m_new = true;          /* changed since it was sent */
 static char     s_ack_to[10], s_ack_seq[6];
 static uint16_t s_ack_ms;                /* until an acknowledgement goes out; 0 = none waits */
+
+/* KISS (3): a TNC for a computer on the cable. The frames wait in the scratch RAM (SCRATCH_Get, 16 KB, the open app's),
+ * each with its FCS, which is checked again just before it is sent: should anything else have written there, the frame
+ * is dropped, not sent. Here only the counts and the parser's state. */
+#define KISS_FEND      0xC0u
+#define KISS_FESC      0xDBu
+#define KISS_TFEND     0xDCu
+#define KISS_TFESC     0xDDu
+#define KISS_QN        16u               /* frames waiting to be sent */
+#define KISS_QUIET_MS  500u              /* the cable quiet this long before the radio keys: the system's guard (app/
+                                         * serialguard.h) holds 500 ms after "!" and two letters, as an APRS position has */
+#define KISS_CLAIM_MS  1000u             /* how often a cable taken by programming is asked for again */
+#define KISS_MIN       15u               /* two addresses and the control byte */
+typedef struct {
+	uint16_t n;                          /* bytes, FCS included */
+	uint8_t  f[AX25_MAX_FRAME];
+} KissFrame_t;
+typedef struct {
+	KissFrame_t q[KISS_QN];              /* a ring: s_k_at is the oldest, s_k_n of them */
+	uint8_t     in[AX25_MAX_FRAME];      /* the frame coming from the computer, unescaped */
+	uint8_t     out[2u * AX25_MAX_FRAME + 4u];   /* a frame heard, escaped for the computer; AX25_ToText's text too */
+} Kiss_t;
+enum { K_HUNT, K_CMD, K_DATA, K_ESC };   /* before the first FEND; the command byte; the frame; after FESC */
+static Kiss_t     *s_k;                  /* in the scratch RAM while KISS runs, else 0 */
+static uint16_t    s_k_in, s_k_wait, s_k_claim;   /* bytes in s_k->in; ms until the next try to send, to ask for the cable */
+static uint8_t     s_k_state, s_k_cmd, s_k_at, s_k_n;
+static uint8_t     s_k_p, s_k_slot;      /* KISS P (0-255) and SLOTTIME (10 ms), from the computer */
+static uint32_t    s_k_byte, s_k_rand;   /* gAppsUptimeMs of the last byte from the computer; p-persistence's dice */
+static uint16_t    s_k_from, s_k_sent, s_k_lost, s_k_heard, s_k_to;   /* frames since KISS started */
+static const char *s_k_why;              /* why the last frame was lost, or 0 */
 
 static uint32_t aprs_freq(void)          /* 10 Hz units */
 {
@@ -249,7 +289,8 @@ static void title(void)
 	char f[12];
 
 	APPS_FormatMhz(f, aprs_freq());
-	UI_TitleBar(s_view >= V_SET ? "APRS SET" : s_view >= V_MSG ? "APRS MESSAGE" : "APRS", s_view >= V_MSG && s_view < V_SET ? "" : f);
+	UI_TitleBar(s_view == V_KISS ? "APRS KISS" : s_view >= V_SET ? "APRS SET" : s_view >= V_MSG ? "APRS MESSAGE" : "APRS",
+	            s_view >= V_MSG && s_view < V_SET ? "" : f);
 }
 
 /* The list: how many were heard, then a row each: call, what it sent, how far (or how long ago).
@@ -517,6 +558,28 @@ static void draw_set(void)
 		bottom("UP/DN, THEN MENU");
 }
 
+/* KISS: the counts, how it sends, and why the last frame was lost */
+static void draw_kiss(void)
+{
+	char b[24], *o;
+
+	line(16, "PC ON CABLE 115200", COLOR_RX);
+	ST7735S_FillRect(0, 27, LCD_WIDTH, 1, COLOR_FAINT);
+	put(put(b, "SEND BY "), s_tx ? "MODEM (TEST)" : "TONE");
+	line(32, b, COLOR_TEXT);
+	o = APPS_PutInt(put(b, "FROM PC "), s_k_from);
+	APPS_PutInt(put(pad(o, b, 11), "SENT "), s_k_sent);
+	line(46, b, COLOR_TEXT);
+	o = APPS_PutInt(put(b, "WAITING "), s_k_n);
+	APPS_PutInt(put(pad(o, b, 11), "LOST "), s_k_lost);
+	line(58, b, s_k_lost ? COLOR_WARN : COLOR_TEXT);
+	o = APPS_PutInt(put(b, "HEARD   "), s_k_heard);
+	APPS_PutInt(put(pad(o, b, 11), "TO PC "), s_k_to);
+	line(70, b, COLOR_TEXT);
+	line(88, s_k_why ? s_k_why : "", COLOR_WARN);
+	bottom("0 TONE/MODEM EXIT END");
+}
+
 static void draw(bool full)
 {
 	if (full) {                           /* the screen it opens on (the menu) is still there: clear it */
@@ -531,6 +594,8 @@ static void draw(bool full)
 		draw_msg();
 	else if (s_view == V_READ)
 		draw_read();
+	else if (s_view == V_KISS)
+		draw_kiss();
 	else
 		draw_set();
 }
@@ -545,7 +610,7 @@ static bool send_modem(const uint8_t *f, unsigned n, const char **done)
 
 	if (!m)
 		return false;
-	(void)m->send(f, n, PRE_FLAGS, FSKTX_ORDER_AUTO);
+	(void)m->send(f, n, s_pre, FSKTX_ORDER_AUTO);
 	switch (m->stat()->result) {
 	case FSKTX_OK:
 		return true;
@@ -594,7 +659,7 @@ static bool tx_frame(const uint8_t *f, unsigned n, const char *done)
 		if (!s_vmode)
 			line(118, s_tx ? "SENDING (MODEM)..." : "SENDING...", COLOR_TX);
 		if (!s_tx || !send_modem(f, n, &done))
-			RADIO_SendAfsk(f, n, PRE_FLAGS);
+			RADIO_SendAfsk(f, n, s_pre);
 		RADIO_EndTx();
 	}
 	gVfo.tx_tone = tone;
@@ -659,6 +724,253 @@ static void send_ack(void)
 }
 
 /* ------------------------------------------------------------------ messages */
+/* ------------------------------------------------------------------ KISS */
+static const SerialFeature_t *cable(void)
+{
+	const SerialFeature_t *c = (const SerialFeature_t *)SYS_Feature(SYS_FEATURE_SERIAL, SERIAL_FEATURE_REV);
+
+	return c && c->size >= sizeof *c ? c : 0;
+}
+
+static uint16_t fcs(const uint8_t *p, unsigned n)   /* AX.25's (the system's AX25_Fcs is not an app's) */
+{
+	uint16_t c = 0xFFFFu;
+
+	while (n--) {
+		c ^= *p++;
+		for (unsigned k = 0; k < 8u; k++)
+			c = (c & 1u) ? (uint16_t)((c >> 1) ^ 0x8408u) : (uint16_t)(c >> 1);
+	}
+	return (uint16_t)~c;
+}
+
+static void kiss_lost(const char *why)
+{
+	s_k_lost++;
+	s_k_why = why;
+	s_redraw = true;
+}
+
+static void kiss_start(void)
+{
+	const SerialFeature_t *c = cable();
+	uint32_t len = 0;
+	uint8_t *m;
+
+	if (!c) {
+		say("KISS: NEWER SYSTEM");
+		return;
+	}
+	if (!c->claim()) {
+		say("KISS: CABLE IN USE");
+		return;
+	}
+	m = SCRATCH_Get(&len);
+	if (!m || len < sizeof(Kiss_t)) {
+		c->release();
+		say("KISS: NO ROOM");
+		return;
+	}
+	s_k = (Kiss_t *)(void *)m;
+	s_k_state = K_HUNT;
+	s_k_in = s_k_wait = s_k_claim = 0;
+	s_k_at = s_k_n = 0;
+	s_k_p = 63u;                         /* the usual defaults, until the computer sets its own */
+	s_k_slot = 10u;
+	s_pre = PRE_FLAGS;
+	s_k_from = s_k_sent = s_k_lost = s_k_heard = s_k_to = 0;
+	s_k_why = 0;
+	s_k_byte = gAppsUptimeMs;
+	s_k_rand = gAppsUptimeMs | 1u;
+	s_ack_ms = 0;                        /* acknowledgements are the computer's now */
+	s_view = V_KISS;
+}
+
+/* why: what to say (0: nothing). The frames still waiting are dropped. */
+static void kiss_end(const char *why)
+{
+	const SerialFeature_t *c = cable();
+
+	if (!s_k)
+		return;
+	if (c)
+		c->release();
+	s_k = 0;
+	s_k_n = 0;
+	s_pre = PRE_FLAGS;
+	s_view = V_LIST;
+	s_sel = 0;
+	if (why)
+		say(why);
+	s_redraw = true;
+}
+
+/* A whole frame from the computer, after its closing FEND */
+static void kiss_frame(void)
+{
+	unsigned n = s_k_in;
+	KissFrame_t *q;
+	uint16_t c;
+
+	if (s_k_cmd == 0xFFu) {              /* KISS "return": the computer is done */
+		kiss_end("KISS ENDED BY THE PC");
+		return;
+	}
+	switch (s_k_cmd & 0x0Fu) {           /* the port (high nibble) is not looked at: one radio, one channel */
+	case 0:                              /* data */
+		break;
+	case 1:                              /* TXDELAY, 10 ms each; a flag is 6.7 ms */
+		if (n)
+			s_pre = (uint8_t)(s_k->in[0] < 6u ? 8u : s_k->in[0] > 100u ? 150u : s_k->in[0] * 3u / 2u);
+		return;
+	case 2:                              /* P */
+		if (n)
+			s_k_p = s_k->in[0];
+		return;
+	case 3:                              /* SLOTTIME */
+		if (n)
+			s_k_slot = s_k->in[0];
+		return;
+	default:                             /* TXTAIL, FULLDUPLEX, SETHARDWARE: nothing here to set */
+		return;
+	}
+	s_k_from++;
+	if (n < KISS_MIN || n > AX25_MAX_FRAME - 2u || !AX25_ToText(s_k->in, n, (char *)s_k->out, sizeof s_k->out)) {
+		kiss_lost("NOT AN AX.25 FRAME");
+		return;
+	}
+	if (s_k_n >= KISS_QN) {
+		kiss_lost("TOO MANY WAITING");
+		return;
+	}
+	q = &s_k->q[(s_k_at + s_k_n) % KISS_QN];
+	for (unsigned i = 0; i < n; i++)
+		q->f[i] = s_k->in[i];
+	c = fcs(q->f, n);
+	q->f[n] = (uint8_t)c;
+	q->f[n + 1u] = (uint8_t)(c >> 8);
+	q->n = (uint16_t)(n + 2u);
+	s_k_n++;
+	s_redraw = true;
+}
+
+static void kiss_byte(uint8_t b)
+{
+	if (b == KISS_FEND) {
+		if (s_k_state == K_DATA || s_k_state == K_ESC)
+			kiss_frame();
+		s_k_state = K_CMD;               /* FEND FEND: still waiting for the command byte */
+		s_k_in = 0;
+		return;
+	}
+	switch (s_k_state) {
+	case K_HUNT:                         /* before the first FEND: not a frame's */
+		return;
+	case K_CMD:
+		s_k_cmd = b;
+		s_k_state = K_DATA;
+		return;
+	case K_ESC:
+		s_k_state = K_DATA;
+		b = b == KISS_TFEND ? KISS_FEND : b == KISS_TFESC ? KISS_FESC : b;
+		break;
+	default:
+		if (b == KISS_FESC) {
+			s_k_state = K_ESC;
+			return;
+		}
+	}
+	if (s_k_in < AX25_MAX_FRAME)         /* longer: kept at this, and refused as too long */
+		s_k->in[s_k_in++] = b;
+}
+
+/* A frame heard (FCS left off), to the computer */
+static void kiss_to_pc(const uint8_t *f, unsigned n)
+{
+	const SerialFeature_t *c = cable();
+	uint8_t *o = s_k->out;
+
+	s_k_heard++;
+	if (n > AX25_MAX_FRAME)
+		return;
+	*o++ = KISS_FEND;
+	*o++ = 0;                            /* data, port 0 */
+	for (unsigned i = 0; i < n; i++) {
+		if (f[i] == KISS_FEND || f[i] == KISS_FESC) {
+			*o++ = KISS_FESC;
+			*o++ = f[i] == KISS_FEND ? KISS_TFEND : KISS_TFESC;
+		} else
+			*o++ = f[i];
+	}
+	*o++ = KISS_FEND;
+	if (c && c->write(s_k->out, (uint16_t)(o - s_k->out)))
+		s_k_to++;
+	else
+		kiss_lost("CABLE TAKEN: NOT TO PC");
+	s_redraw = true;
+}
+
+/* The oldest frame waiting, once the cable has been quiet KISS_QUIET_MS (nothing comes in while the radio sends), the
+ * channel is free and p-persistence says so; refused or spoiled: dropped, and why is on the screen */
+static void kiss_send(void)
+{
+	KissFrame_t *q;
+
+	if (!s_k_n || gAppsUptimeMs - s_k_byte < KISS_QUIET_MS)
+		return;
+	if (s_k_wait) {
+		s_k_wait = s_k_wait > APP_TICK_MS ? (uint16_t)(s_k_wait - APP_TICK_MS) : 0;
+		return;
+	}
+	s_k_rand = s_k_rand * 1103515245u + 12345u;
+	if (RADIO_Carrier() || ((s_k_rand >> 16) & 0xFFu) > s_k_p) {
+		s_k_wait = (uint16_t)(s_k_slot ? s_k_slot * 10u : APP_TICK_MS);
+		return;
+	}
+	q = &s_k->q[s_k_at];
+	s_k_at = (uint8_t)((s_k_at + 1u) % KISS_QN);
+	s_k_n--;
+	if (q->n < KISS_MIN + 2u || q->n > AX25_MAX_FRAME
+	    || fcs(q->f, q->n - 2u) != (uint16_t)(q->f[q->n - 2u] | q->f[q->n - 1u] << 8)) {
+		kiss_lost("SPOILED: NOT SENT");
+		return;
+	}
+	if (tx_frame(q->f, q->n, 0)) {
+		s_k_sent++;
+		s_k_why = 0;
+	} else {
+		const char *why = RADIO_TxRefusal();
+		kiss_lost(why ? why : "TX REFUSED");
+	}
+	s_redraw = true;
+}
+
+/* Every tick on the KISS screen: what the computer sent, and then perhaps a frame on the air */
+static void kiss_poll(void)
+{
+	const SerialFeature_t *c = cable();
+	uint8_t b[64];
+	uint16_t n;
+
+	if (!c || !s_k)
+		return;
+	if ((s_k_claim = (uint16_t)(s_k_claim + APP_TICK_MS)) >= KISS_CLAIM_MS) {
+		s_k_claim = 0;
+		if (c->claim()) {                /* it had been taken (programming): ours again, from a new frame */
+			s_k_state = K_HUNT;
+			s_k_why = "CABLE WAS TAKEN";
+			s_redraw = true;
+		}
+	}
+	for (unsigned k = 0; k < 8u && s_k && (n = c->read(b, sizeof b)) != 0; k++) {
+		s_k_byte = gAppsUptimeMs;
+		for (unsigned i = 0; i < n && s_k; i++)
+			kiss_byte(b[i]);
+	}
+	if (s_k)
+		kiss_send();
+}
+
 static void reply_to(const char *call)
 {
 	if (!same(s_to, call)) {
@@ -773,14 +1085,16 @@ static void heard(const uint8_t *frame, unsigned len)
 	char me[10];
 	AprsHeard_t h;
 
+	if (s_k)
+		kiss_to_pc(frame, len);
 	if (!AX25_ToText(frame, len, text, sizeof text))
 		return;
 	MON_Event("aprs", text);
 	APRS_CallText(me, &s_c);
 	if (!APRS_Describe(text, me, &h))
 		return;
-	if (for_me(&h) || h.kind[0] == 'R' || (h.kind[0] == 'A' && h.kind[1] == 'C'))
-		message(&h);
+	if (!s_k && (for_me(&h) || h.kind[0] == 'R' || (h.kind[0] == 'A' && h.kind[1] == 'C')))
+		message(&h);                     /* in KISS the computer has them */
 	for (unsigned i = 0; i < s_n; i++) {  /* heard before: to the top */
 		Heard_t e = s_heard[i];
 		bool same = true;
@@ -1251,6 +1565,7 @@ static void leave(void)
 {
 	uint8_t p[APRS_PACK_LEN];
 
+	kiss_end(0);
 	if (s_vmode) {
 		if (!APP_Background(vm_tick))
 			vm_end();
@@ -1271,6 +1586,14 @@ static void leave(void)
 
 static AppsResult_t key(KEY_Code_t k)
 {
+	if (s_view == V_KISS) {
+		if (k == KEY_ACT_EXIT)
+			kiss_end(0);
+		else if (k == KEY_0 && tx_toggle())
+			say(s_tx ? "SEND BY MODEM (TEST)" : "SEND BY TONE");
+		s_redraw = true;
+		return APPS_STAY;
+	}
 	if (s_view == V_EDIT) {
 		edit_key(k);
 		return APPS_STAY;
@@ -1365,6 +1688,8 @@ static AppsResult_t key(KEY_Code_t k)
 		s_mrow = unread() ? 3u : s_to[0] ? 1u : 0u;
 	} else if (k == KEY_1)
 		send_beacon();
+	else if (k == KEY_3)
+		kiss_start();
 	else if (k == KEY_0 && tx_toggle())
 		say(s_tx ? "SEND BY MODEM (TEST)" : "SEND BY TONE");
 	s_redraw = true;
@@ -1378,6 +1703,8 @@ static AppsResult_t tick(bool full)
 
 	if (n)
 		heard(f, n);
+	if (s_view == V_KISS)
+		kiss_poll();
 #if DEBUGGING
 	{
 		static uint16_t syn;
@@ -1406,4 +1733,4 @@ static AppsResult_t tick(bool full)
 }
 
 USER_APP_FULL("APRS", enter, key, tick, leave, false, false,
-	"UP/DN  PICK\nMENU  DETAILS\n1  SEND BEACON\n2  MESSAGES\n*  SETTINGS\n0  TONE OR MODEM\nEXIT  LEAVE\nIN SETTINGS:\nMENU  PICK OR KEEP\nUP/DN  CHANGE\n*  N/S OR E/W", 0);
+	"UP/DN  PICK\nMENU  DETAILS\n1  SEND BEACON\n2  MESSAGES\n3  KISS TNC (CABLE)\n*  SETTINGS\n0  TONE OR MODEM\nEXIT  LEAVE\nIN SETTINGS:\nMENU  PICK OR KEEP\nUP/DN  CHANGE\n*  N/S OR E/W", 0);
