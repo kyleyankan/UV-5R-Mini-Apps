@@ -59,6 +59,26 @@
 #define FSKRX_MODE_APRS 1u               /* older systems' headers: their mode 1 is FFSK 1200/2400 too */
 #endif
 
+/* Headers without the modem's table (the site builds apps against the released system): its id, revision and layout
+ * as module/feature.h and radio/fsktx.h have them, so a build from those headers still finds the table on a system
+ * that has it, and gets NULL on one that doesn't. For trying it before the system's headers carry it; goes when they do. */
+#ifndef SYS_FEATURE_FSKTX
+#define SYS_FEATURE_FSKTX  12u
+#define FSKTX_FEATURE_REV  1u
+#define FSKTX_ORDER_AUTO   0xFFu
+enum { FSKTX_NONE, FSKTX_OK, FSKTX_NO_DONE, FSKTX_SHORT, FSKTX_REFUSED };
+typedef struct {
+	uint16_t bytes, refills, ms;
+	uint8_t  order, result;
+} FskTxStat_t;
+typedef struct {
+	uint16_t size;
+	uint16_t rev;
+	bool (*send)(const uint8_t *frame, unsigned len, unsigned pre_flags, uint8_t order);
+	const FskTxStat_t *(*stat)(void);
+} FskTxFeature_t;
+#endif
+
 typedef struct {
 	AprsHeard_t h;
 	uint32_t    t;                       /* gAppsUptimeMs when last heard */
