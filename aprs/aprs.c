@@ -3,9 +3,16 @@
  * While open, the selected side listens on the region's APRS frequency (144.390 MHz in the US, 144.800 in Europe,
  * 145.175 in Australia); the VFO is put back when it closes, and nothing is saved meanwhile (APP_HoldSaves).
  *
- *   Receive   through the BK4819's FSK modem (radio/fskrx.c, experimental, not tried on a radio yet). Heard
- *             stations are listed newest first: call, kind, distance (when both positions are known). The line under
- *             the title shows how far the receiver gets: sync words found, good frames, bad checksums.
+ *   Receive   as RECEIVE says (the settings' last row, kept in the app's own flash):
+ *             CHIP  the BK4819's own FSK modem (radio/fskrx.c, experimental). On an NRFB radio it decodes few frames:
+ *                   it syncs late and loses words (the system's docs/RE-NOTES.md, 2026-12-17).
+ *             WIRE  the receive-audio wire (the system's docs/RX-WIRE.md, a hardware mod) and the system's software
+ *                   demodulator (FSKRX_MODE_WIRE). The radio's own sound is decoded, so the squelch has to open and
+ *                   the speaker plays the packets; the chip's volume setting sets the wire's level too. Tested on a
+ *                   PC only. On a system without it the chip's modem runs: the list's top line says (CHIP), and
+ *                   opening the app says why. So it does while another holds the wire, until it lets go. A radio
+ *                   without the wire hears nothing this way.
+ *             Heard stations are listed newest first: call, kind, distance (when both positions are known).
  *   Send      1 sends our position report now (radio/aprs.c, AFSK from the BK4819's tone generator: send_tones
  *             below, not RADIO_SendAfsk, see there), through the normal transmit checks (TX lock: only where the radio
  *             may transmit). With BEACON set, it is also sent every 10, 20 or 30 minutes while the app is open.
@@ -16,15 +23,16 @@
  *   Settings  * : MENU picks a row, UP/DOWN change it (call sign, position and frequency are typed), MENU keeps it,
  *             EXIT puts it back. The frequency (typed in MHz; none: the region's) is kept in the app's own flash.
  *             The rows: call sign (keypad letters, ui/textentry.h: 2 = A B C 2 ..., F numbers), SSID, icon, latitude and longitude (typed DDMM.m, *
- *             flips N/S or E/W), the beacon time and how to send (TONE or MODEM). Kept with the radio's settings, but for
- *             SEND BY.
+ *             flips N/S or E/W), the beacon time, how to send (TONE or MODEM) and how to receive (CHIP or WIRE). Kept
+ *             with the radio's settings, but for SEND BY; the frequency and RECEIVE in the app's own flash.
  *
  *   Messages  2 : who to, the text, SEND, and the last messages to us. One to us opens by itself (unless something is being
  *             typed or set), MENU answers it. Numbered messages to us are acknowledged; ours carry a number, and the
  *             screen says when the other station has it. Kept while the radio is on.
  *
  *   Mode      MODULATION can be APRS (as the data band of bigger radios): the main screen's side then decodes APRS on its
- *             own frequency in the background, its sound off. A station heard shows on the main screen's bottom for 8 s
+ *             own frequency in the background, its sound off (but with RECEIVE WIRE: the wire needs the chip's
+ *             sound). A station heard shows on the main screen's bottom for 8 s
  *             (call, distance and direction, or what it sent), a message to us with the envelope, and is acknowledged.
  *             The timed beacon goes out from there too. The list and the messages are here when the app is opened.
  *
@@ -67,6 +75,10 @@
 #ifndef FSKRX_MODE_APRS
 #define FSKRX_MODE_APRS 1u               /* older systems' headers: their mode 1 is FFSK 1200/2400 too */
 #endif
+#ifndef FSKRX_MODE_WIRE
+#define FSKRX_MODE_WIRE 2u               /* the receive-audio wire (system 2026-12-17 on); older ones run the chip's
+                                          * modem for it, or (mode & 1) their 1200/1800 profile: rx_start fixes that */
+#endif
 
 /* Headers without the modem's table (the site builds apps against the released system): its id, revision and layout
  * as module/feature.h and radio/fsktx.h have them, so a build from those headers still finds the table on a system
@@ -95,11 +107,19 @@ typedef struct {
 } Heard_t;
 
 enum { V_LIST, V_DETAIL, V_MSG, V_READ, V_TYPE, V_SET, V_EDIT, V_KISS };   /* V_TYPE: a field of V_MSG */
-enum { S_FREQ, S_CALL, S_SSID, S_ICON, S_LAT, S_LON, S_BEACON, S_TX, S_N };
-#define FREQ_KEY   0x46525031u          /* the tag of the kept frequency */
+enum { S_FREQ, S_CALL, S_SSID, S_ICON, S_LAT, S_LON, S_BEACON, S_TX, S_RX, S_N };
+#define FREQ_KEY   0x46525031u          /* the tag of the kept frequency alone (1.8 and before) */
+#define KEEP_KEY   0x46525032u          /* the tag of Kept_t (1.9): the app keeps one record, under one tag */
+typedef struct {
+	uint32_t freq;                       /* s_freq */
+	uint32_t rx;                         /* s_rx (a word: no padding goes to the flash) */
+} Kept_t;
 
 static AprsConf_t s_c;
-static uint32_t   s_freq, s_freq_kept;   /* 10 Hz units, 0: the region's */
+static uint32_t   s_freq;                /* 10 Hz units, 0: the region's */
+static Kept_t     s_kept;                /* as the app's flash has it */
+static uint8_t    s_rx;                  /* RECEIVE: 0 the chip's modem, 1 the wire */
+static bool       s_rx_wait;             /* WIRE found the wire in use: taken once it is free (rx_retry) */
 static uint8_t    s_old;                 /* a choice row's value before UP/DOWN, for EXIT */
 static Vfo_t      s_vfo_was;
 static Heard_t    s_heard[HEARD_N];
@@ -183,6 +203,26 @@ static const StorageFeature_t *store(void)
 
 	return st && st->size >= sizeof *st ? st : 0;
 }
+
+/* the frequency and RECEIVE from the app's flash; 1.8 and before kept the frequency alone */
+static void load_kept(void)
+{
+	const StorageFeature_t *st = store();
+	Kept_t k = { 0, 0 };
+
+	if (st && st->load(KEEP_KEY, &k, sizeof k) != sizeof k) {
+		k.rx = 0;
+		if (st->load(FREQ_KEY, &k.freq, sizeof k.freq) != sizeof k.freq)
+			k.freq = 0;
+	}
+	k.rx &= 1u;
+	s_kept = k;
+	s_freq = k.freq;
+	s_rx = (uint8_t)k.rx;
+}
+
+/* the receiver runs on the wire now */
+static bool on_wire(void) { return FSKRX_Stat()->mode == FSKRX_MODE_WIRE; }
 
 /* The FSK modem's transmitter: 0 on a system without it (its headers have no SYS_FEATURE_FSKTX, or its table) */
 #ifdef SYS_FEATURE_FSKTX
@@ -302,9 +342,11 @@ static void draw_list(void)
 	char b[24], *o;
 
 	if (!s_n)
-		put(b, "LISTENING");
+		o = put(b, "LISTENING");
 	else
-		put(APPS_PutInt(b, s_n), s_n == 1u ? " STATION" : " STATIONS");
+		o = put(APPS_PutInt(b, s_n), s_n == 1u ? " STATION" : " STATIONS");
+	if (s_rx)                             /* RECEIVE WIRE: what runs, the wire or (in its place) the chip's modem */
+		put(o, on_wire() ? " (WIRE)" : " (CHIP)");
 	UI_PrintPadded(b, 4, 16, COLOR_RX, COLOR_BG, 20);
 	ST7735S_FillRect(0, 27, LCD_WIDTH, 1, COLOR_FAINT);
 	for (unsigned r = 0; r < HEARD_N; r++) {
@@ -469,6 +511,7 @@ static void draw_read(void)
 }
 
 static const char *const TX_NAME[2] = { "TONE", "MODEM" };
+static const char *const RX_NAME[2] = { "CHIP", "WIRE" };
 static const char *const EVERY_NAME[4] = { "OFF", "10 MIN", "20 MIN", "30 MIN" };
 
 static void set_value(char *o, unsigned row)
@@ -487,6 +530,7 @@ static void set_value(char *o, unsigned row)
 	case S_LAT:    APRS_LatText(o, s_c.lat); break;
 	case S_LON:    APRS_LonText(o, s_c.lon); break;
 	case S_BEACON: put(o, EVERY_NAME[s_c.every & 3u]); break;
+	case S_RX:     put(o, RX_NAME[s_rx & 1u]); break;
 	default:       put(o, TX_NAME[s_tx & 1u]); break;
 	}
 }
@@ -532,20 +576,21 @@ static void edit_value(char *o, unsigned row)
 
 static void draw_set(void)
 {
-	static const char *const LABEL[S_N] = { "FREQ", "CALL", "SSID", "ICON", "LAT", "LON", "BEACON", "SEND BY" };
+	static const char *const LABEL[S_N] = { "FREQ", "CALL", "SSID", "ICON", "LAT", "LON", "BEACON", "SEND BY",
+	                                        "RECEIVE" };
 
 	for (unsigned r = 0; r < S_N; r++) {
 		char b[24], *o = put(b, LABEL[r]);
 		uint16_t bg = r != s_row ? COLOR_BG : s_view == V_EDIT ? COLOR_WARN : COLOR_ACCENT;
 		uint16_t fg = r == s_row && s_view == V_EDIT ? COLOR_BG : COLOR_TEXT;
-		uint8_t y = (uint8_t)(15u + 12u * r);
+		uint8_t y = (uint8_t)(15u + 11u * r);   /* 9 rows above the hint (y 118) */
 
 		o = pad(o, b, 8);
 		if (s_view == V_EDIT && r == s_row)
 			edit_value(o, r);
 		else
 			set_value(o, r);
-		ST7735S_FillRect(0, y, LCD_WIDTH, 12, bg);
+		ST7735S_FillRect(0, y, LCD_WIDTH, 11, bg);
 		UI_PrintString(b, 2, (uint8_t)(y + 2u), fg, bg, 1);
 	}
 	if (s_view != V_EDIT)
@@ -577,6 +622,7 @@ static void draw_kiss(void)
 	APPS_PutInt(put(pad(o, b, 11), "TO PC "), s_k_to);
 	line(70, b, COLOR_TEXT);
 	line(88, s_k_why ? s_k_why : "", COLOR_WARN);
+	line(100, on_wire() ? "RECEIVE BY WIRE" : "RECEIVE BY CHIP", COLOR_TEXT);
 	bottom("0 TONE/MODEM EXIT END");
 }
 
@@ -701,6 +747,29 @@ static bool send_tones(const uint8_t *f, unsigned n, unsigned pre)
 	return true;
 }
 
+/* The receiver, the way RECEIVE says. WIRE on a system without it: one that runs the chip's modem for any mode is
+ * left so; one that took 2 as its 1200/1800 profile (mode & 1, before PR 103) gets the APRS profile. tell: say why
+ * the chip's modem runs for WIRE. */
+static void rx_start(bool tell)
+{
+	s_rx_wait = false;
+	FSKRX_Start(s_rx ? FSKRX_MODE_WIRE : FSKRX_MODE_APRS);
+	if (!s_rx || on_wire())
+		return;
+	if (FSKRX_Stat()->mode != FSKRX_MODE_APRS)
+		FSKRX_Start(FSKRX_MODE_APRS);
+	s_rx_wait = WIRE_On();               /* another holds it (AUDIO LINK lets go once an app is open) */
+	if (tell)
+		say(s_rx_wait ? "WIRE IN USE: CHIP" : "WIRE: NEWER SYSTEM");
+}
+
+/* every tick: WIRE, the chip's modem in its place while the wire was in use, and the wire free now */
+static void rx_retry(void)
+{
+	if (s_rx_wait && !WIRE_On())
+		rx_start(false);
+}
+
 /* SEND BY: the other way. False, and it says why, when this system has no modem transmitter. */
 static bool tx_toggle(void)
 {
@@ -732,7 +801,7 @@ static bool tx_frame(const uint8_t *f, unsigned n, const char *done)
 	}
 	gVfo.tx_tone = tone;
 	gVfo.ptt_id = pid;
-	FSKRX_Start(FSKRX_MODE_APRS);
+	rx_start(false);
 	if (!ok) {
 		const char *why = RADIO_TxRefusal();
 		if (done)
@@ -1232,12 +1301,15 @@ static void timers(bool beacon)
 /* The system enters the app with gAppMode set (the main screen's frequency, already tuned) and leaves it at once; it goes on
  * here in the background. Ended (tick(false)) when another app opens or the side, its mode or frequency changes; the
  * radio's own settings back with RADIO_Apply. This app's RAM stays as it is, so the list is here when the app opens. */
-static void vm_regs(void)               /* a data band: the chip's own sound down; again after the radio sets it */
+/* A data band: the chip's own sound down (REG_48 bits 3-0, its DAC gain), again after the radio sets it. On the wire,
+ * which carries that sound, up as the radio sets it (BK4819_SetVolume: 0xF), so the speaker plays the packets. */
+static void vm_regs(void)
 {
 	uint16_t r = BK4819_ReadRegister(0x48);
+	uint16_t want = on_wire() ? (uint16_t)(r | 0xFu) : (uint16_t)(r & ~0xFu);
 
-	if (r & 0xFu)
-		BK4819_WriteRegister(0x48, (uint16_t)(r & ~0xFu));
+	if (r != want)
+		BK4819_WriteRegister(0x48, want);
 }
 
 static void vm_end(void)
@@ -1260,6 +1332,7 @@ static void vm_tick(bool run)
 	}
 	if ((n = FSKRX_Poll(&f)) != 0)
 		heard(f, n);
+	rx_retry();
 	timers(true);
 	vm_regs();                           /* one register read a tick */
 }
@@ -1274,14 +1347,14 @@ static void start(bool fresh)
 	if (fresh || !s_beacon_ms || s_beacon_ms > every_ms())
 		s_beacon_ms = every_ms();        /* as a mode: kept while it stops and starts again */
 	s_last = gAppsUptimeMs;
-	FSKRX_Start(FSKRX_MODE_APRS);
+	rx_start(true);
 }
 
 static void vm_start(void)
 {
-	vm_regs();
+	s_vmode = true;                      /* first: what rx_start says goes to the main screen */
 	start(false);
-	s_vmode = true;
+	vm_regs();                           /* after: the wire keeps the chip's sound */
 }
 
 /* ------------------------------------------------------------------ editing */
@@ -1292,6 +1365,7 @@ static uint8_t choice(int by)
 	case S_SSID:   return s_c.ssid = (uint8_t)((s_c.ssid + 16 + by) & 15);
 	case S_ICON:   return s_c.icon = (uint8_t)((s_c.icon + (int)APRS_ICONS + by) % (int)APRS_ICONS);
 	case S_BEACON: return s_c.every = (uint8_t)((s_c.every + 4 + by) & 3);
+	case S_RX:     return s_rx = (uint8_t)((s_rx + (by != 0)) & 1u);   /* the receiver takes it at the settings' EXIT */
 	default:
 		if (by)
 			(void)tx_toggle();
@@ -1388,6 +1462,8 @@ static void edit_key(KEY_Code_t k)
 				s_c.icon = s_old;
 			else if (s_row == S_BEACON)
 				s_c.every = s_old;
+			else if (s_row == S_RX)
+				s_rx = s_old;
 			else
 				s_tx = s_old;
 			s_view = V_SET;
@@ -1538,7 +1614,14 @@ static bool mon(const char *a)
 		return true;
 	}
 	if (mword(&a, "restart")) {
-		FSKRX_Start(FSKRX_MODE_APRS);
+		rx_start(true);
+		return true;
+	}
+	if (mword(&a, "rx")) {                /* rx 0 = CHIP, rx 1 = WIRE (RECEIVE, kept when the app closes); says what runs */
+		s_rx = (uint8_t)(mhex(&a) & 1u);
+		rx_start(true);
+		MON_Line(on_wire() ? "@rx wire" : "@rx chip");
+		s_redraw = true;
 		return true;
 	}
 	if (mword(&a, "beacon")) {
@@ -1589,7 +1672,7 @@ static bool mon(const char *a)
 		heard(f, n - 2u);
 		return true;
 	}
-	MON_Line("@app: stat raw tx N sync HHHH LLLL restart beacon conf heard TNC2");
+	MON_Line("@app: stat raw tx N rx N sync HHHH LLLL restart beacon conf heard TNC2");
 	return mword(&a, "help");
 }
 #endif
@@ -1597,16 +1680,10 @@ static bool mon(const char *a)
 /* ------------------------------------------------------------------ the app */
 static void enter(void)
 {
+	load_kept();                         /* here: a background tick reads nothing from the app's flash */
 	if (gAppMode) {                      /* as the main screen's mode */
 		vm_start();
 		return;
-	}
-	{
-		const StorageFeature_t *st = store();
-		uint32_t f = 0;
-
-		s_freq = st && st->load(FREQ_KEY, &f, sizeof f) == sizeof f ? f : 0;
-		s_freq_kept = s_freq;
 	}
 	s_vfo_was = gVfo;
 	APP_HoldSaves(true);
@@ -1648,8 +1725,12 @@ static void leave(void)
 	APP_HoldSaves(false);
 	APRS_Pack(&s_c, p);
 	APP_SetAprsConf(p);
-	if (s_freq != s_freq_kept && store())
-		(void)store()->save(FREQ_KEY, &s_freq, sizeof s_freq);
+	if ((s_freq != s_kept.freq || s_rx != s_kept.rx) && store()) {
+		Kept_t k = { s_freq, s_rx };
+
+		if (store()->save(KEEP_KEY, &k, sizeof k) == sizeof k)
+			s_kept = k;
+	}
 }
 
 static AppsResult_t key(KEY_Code_t k)
@@ -1714,8 +1795,9 @@ static AppsResult_t key(KEY_Code_t k)
 			if (gVfo.freq != aprs_freq()) {
 				gVfo.freq = aprs_freq();
 				RADIO_Apply();
-				FSKRX_Start(FSKRX_MODE_APRS);
-			}
+				rx_start(true);
+			} else if (s_rx != on_wire())    /* RECEIVE changed (or WIRE again, if the chip's modem ran for it) */
+				rx_start(true);
 		} else if (k == KEY_ACT_UP)
 			s_row = (uint8_t)((s_row + S_N - 1u) % S_N);
 		else if (k == KEY_ACT_DOWN)
@@ -1771,6 +1853,7 @@ static AppsResult_t tick(bool full)
 
 	if (n)
 		heard(f, n);
+	rx_retry();
 	if (s_view == V_KISS)
 		kiss_poll();
 #if DEBUGGING

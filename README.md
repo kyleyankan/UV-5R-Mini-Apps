@@ -29,7 +29,7 @@ type that number to jump to it. The numbers are the menu's, so they shift as app
 | [SAT](sat) | FM satellites with the Doppler shift followed; receive only | Listen |
 | [TONECALL](tonecall) | tone bursts for repeaters | Tools |
 | [ZONES](zones) | lists the zones (written by the CPS or Codeplug Studio) and a zone's channels, and puts the selected side in a zone; needs a system with the zone feature table | Tools |
-| [APRS](aprs) | positions, stations heard and messages | Digital |
+| [APRS](aprs) | positions, stations heard and messages; receives through the radio chip, or the receive-audio wire if the radio has it (not yet tried on a radio) | Digital |
 | [BLE SCAN](btscan), [BLE SPAM](blespam), [BT BEACON](btbeacon), [BT CHIRP](btchirp), [BT INFO](btinfo), [BT SERIAL](btserial), [FIND HUB](findhub) | Bluetooth tools | Bluetooth |
 | [CHANNELS](chbook), [FREQ COPY](fcopy), [FREQ LIST](freqlist), [HAM REF](hamref), [MORSE](morseapp), [SIGNAL METER](meter), [SPECTRUM](spectrum), [TIMER](timer), [WATERFALL](waterfall) | were part of the system until 1.0.17 | Tools |
 | [MARINE](marine), [SNAKE](snake), [SUB-GHZ](subghz), [TEXT](text) | were part of the system until 1.0.17 | Listen, Games, Digital |

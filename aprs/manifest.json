@@ -1,16 +1,16 @@
 {
   "name": "APRS",
   "title": "APRS",
-  "version": "1.8",
+  "version": "1.9",
   "category": "Digital",
-  "description": "Sends your position, lists the stations it hears, and sends and reads messages. Or set MODULATION to APRS: the main screen then shows each station it hears, takes messages and sends your beacon. Key 3 makes it a KISS TNC for a program on a computer, over the programming cable.",
+  "description": "Sends your position, lists the stations it hears, and sends and reads messages. It receives through the radio chip, or through the receive-audio wire on a radio that has it. Or set MODULATION to APRS: the main screen then shows each station it hears, takes messages and sends your beacon. Key 3 makes it a KISS TNC for a program on a computer, over the programming cable.",
   "system": "1.0.22",
   "id": 6,
   "sources": [
     "aprs.c",
     "aprs_pkt.c"
   ],
-  "news": "1.8: sending by TONE no longer turns on the radio's own monitor of the tones, which left a silent carrier on the air: on a radio, a frame 1.7 sent from KISS could not be heard (key 1 sends the same way). On the same radio, 1.8's tones were heard on the air (2026-12-16), and a receive-only igate decoded two of its beacons and passed them to APRS-IS (2026-12-17). 1.7: KISS TNC on the programming cable (key 3, 115200 baud): a program on a computer sends through the radio and gets every frame it hears. Tried on a radio: frames sent and received over the cable, but the transmitter sent a silent carrier (see 1.8). 1.6: SEND BY (key 0, or the last row of the settings) can send through the radio chip's own modem: a test, 1200/1800 Hz, not tried on a radio, and only on a system that has it. The receiver always uses the APRS profile. 1.5: installed from the Apps page instead of built into the system (system 1.0.18 or newer).",
+  "news": "1.9: RECEIVE (the last row of the settings, kept in the app's flash with the frequency): CHIP, the radio chip's own modem as before, or WIRE: the receive-audio wire (a hardware mod) and the system's software demodulator, on a system that has it (2026-12-17 on). With WIRE the squelch has to open and the speaker plays the packets. If the system has no such demodulator the chip's modem runs: the list's top line says (CHIP) and the app says why; the same while something else holds the wire, until it lets go. Tested on a PC only. 1.8: sending by TONE no longer turns on the radio's own monitor of the tones, which left a silent carrier on the air: on a radio, a frame 1.7 sent from KISS could not be heard (key 1 sends the same way). On the same radio, 1.8's tones were heard on the air (2026-12-16), and a receive-only igate decoded two of its beacons and passed them to APRS-IS (2026-12-17). 1.7: KISS TNC on the programming cable (key 3, 115200 baud): a program on a computer sends through the radio and gets every frame it hears. Tried on a radio: frames sent and received over the cable, but the transmitter sent a silent carrier (see 1.8). 1.6: SEND BY (key 0, or the last row of the settings) can send through the radio chip's own modem: a test, 1200/1800 Hz, not tried on a radio, and only on a system that has it. The receiver always uses the APRS profile. 1.5: installed from the Apps page instead of built into the system (system 1.0.18 or newer).",
   "warning": "Experimental.",
   "needs": "APP_Background",
   "picture": "aprs.png"
